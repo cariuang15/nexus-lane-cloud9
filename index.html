@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nexus Lane — Crystal Defense</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background:#070b18; color:#e8ecff; font-family: "Segoe UI", system-ui, sans-serif;
+         min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:14px; }
+  h1 { font-size:22px; letter-spacing:2px; color:#ffd76a; text-shadow:0 0 14px #b8860b66; }
+  h1 span { color:#7fd4ff; }
+  #wrap { position:relative; width:min(960px, 96vw); }
+  canvas { width:100%; display:block; border:2px solid #2b3a6e; border-radius:12px; background:#0d1430;
+           box-shadow:0 10px 40px #000a; cursor:crosshair; }
+  #bar { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; font-size:13px; color:#aebadd; }
+  #bar b { color:#fff; }
+  button { background:#1b2a5e; color:#fff; border:1px solid #3d55a8; border-radius:8px;
+           padding:7px 16px; font-size:14px; cursor:pointer; }
+  button:hover { background:#26397c; }
+</style>
+</head>
+<body>
+<h1>NEXUS <span>LANE</span></h1>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="bar">
+  <span><b>WASD</b> move</span><span><b>Mouse</b> aim</span><span><b>Click / Space</b> attack</span>
+  <span><b>Q</b> dash</span><span><b>E</b> nova</span><span><b>R</b> ultimate</span>
+  <span><b>P</b> pause</span><span><b>M</b> mute</span>
+  <button id="startBtn">▶ Start / Restart</button>
+</div>
+
+<script>
+"use strict";
+// Nexus Lane — Crystal Defense. A brand-new lane-defense arena mini game.
+// Original art drawn with canvas shapes only. No external assets or requests.
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 540;
+const NEXUS = { x: 92, y: H / 2, r: 34 };
+const TURRETS = [ { x: 300, y: 150 }, { x: 300, y: 390 } ];
+
+let state = "menu"; // menu | playing | upgrade | paused | over
+let score = 0, gold = 0, wave = 0, kills = 0, shake = 0, time = 0, muted = false;
+let hero, nexusHp, enemies, bolts, orbs, particles, texts, spawnQueue, spawnTimer, waveActive, choices;
+const keys = {};
+const mouse = { x: W / 2, y: H / 2, down: false };
+
+function resetHero() {
+  return { x: 220, y: H / 2, r: 16, hp: 100, maxHp: 100, speed: 215, dmg: 16,
+           fireRate: 0.32, cd: 0, dashCd: 0, novaCd: 0, ultCd: 0, level: 1, xp: 0,
+           multi: 1, pierce: 0, regen: 0, crit: 0.05 };
+}
+function newGame() {
+  hero = resetHero();
+  nexusHp = 500; score = 0; gold = 40; wave = 0; kills = 0; time = 0;
+  enemies = []; bolts = []; orbs = []; particles = []; texts = [];
+  spawnQueue = []; spawnTimer = 0; waveActive = false; choices = [];
+  state = "playing";
+  nextWave();
+}
+
+// ---------- audio (tiny WebAudio blips, no files) ----------
+let AC = null;
+function beep(freq, dur, type, vol) {
+  if (muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || "square"; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.04, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* audio optional */ }
+}
+
+// ---------- waves ----------
+function nextWave() {
+  wave++;
+  spawnQueue = [];
+  const n = 6 + wave * 3;
+  for (let i = 0; i < n; i++) {
+    let kind = "minion";
+    const r = Math.random();
+    if (wave >= 2 && r < 0.18) kind = "runner";
+    else if (wave >= 3 && r < 0.32) kind = "spitter";
+    else if (wave >= 4 && r < 0.42) kind = "brute";
+    else if (wave >= 5 && r < 0.50) kind = "splitter";
+    spawnQueue.push(kind);
+  }
+  if (wave % 5 === 0) spawnQueue.push("boss");
+  spawnTimer = 0.5; waveActive = true;
+  addText(W / 2, 90, "WAVE " + wave, "#ffd76a", 34);
+  beep(392, 0.18, "triangle", 0.06);
+}
+const KINDS = {
+  minion:   { hp: 34,  speed: 46, r: 14, dmg: 8,  gold: 6,  xp: 1, color: "#e0556b", score: 10 },
+  runner:   { hp: 22,  speed: 92, r: 11, dmg: 6,  gold: 8,  xp: 1, color: "#ff9f43", score: 15 },
+  spitter:  { hp: 30,  speed: 40, r: 13, dmg: 7,  gold: 10, xp: 2, color: "#b06ee0", score: 20, range: 230 },
+  brute:    { hp: 150, speed: 30, r: 23, dmg: 22, gold: 18, xp: 3, color: "#c0392b", score: 40 },
+  splitter: { hp: 44,  speed: 52, r: 15, dmg: 8,  gold: 9,  xp: 2, color: "#2ecc71", score: 20 },
+  boss:     { hp: 900, speed: 24, r: 38, dmg: 45, gold: 120, xp: 12, color: "#8e1f3c", score: 300 }
+};
+function spawn(kind, x, y) {
+  const k = KINDS[kind], scale = 1 + (wave - 1) * 0.16;
+  enemies.push({ kind, x: x ?? W + 40, y: y ?? (70 + Math.random() * (H - 140)),
+    hp: k.hp * scale, maxHp: k.hp * scale, speed: k.speed * (0.9 + Math.random() * 0.2),
+    r: k.r, dmg: k.dmg, gold: k.gold, xp: k.xp, color: k.color, score: k.score,
+    range: k.range || 0, atkCd: 0, shootCd: 1 + Math.random(), slow: 0, flash: 0 });
+}
+
+// ---------- upgrades ----------
+const UPGRADES = [
+  { name: "Sharper Bolts", desc: "+5 attack damage", apply: h => h.dmg += 5 },
+  { name: "Rapid Caster", desc: "Attack 18% faster", apply: h => h.fireRate *= 0.82 },
+  { name: "Twin Shot", desc: "+1 projectile per attack", apply: h => h.multi += 1 },
+  { name: "Piercing Light", desc: "Bolts pierce +1 enemy", apply: h => h.pierce += 1 },
+  { name: "Swift Boots", desc: "+14% move speed", apply: h => h.speed *= 1.14 },
+  { name: "Vitality", desc: "+30 max HP, heal 30", apply: h => { h.maxHp += 30; h.hp = Math.min(h.maxHp, h.hp + 30); } },
+  { name: "Regeneration", desc: "+0.8 HP per second", apply: h => h.regen += 0.8 },
+  { name: "Deadly Focus", desc: "+12% critical chance", apply: h => h.crit += 0.12 },
+  { name: "Repair Crystal", desc: "Nexus heals 120 HP", apply: () => nexusHp = Math.min(500, nexusHp + 120) },
+  { name: "Golden Touch", desc: "+70 gold now", apply: () => gold += 70 }
+];
+function offerUpgrades() {
+  const pool = [...UPGRADES]; choices = [];
+  for (let i = 0; i < 3; i++) choices.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  state = "upgrade";
+}
+function pickUpgrade(i) {
+  if (state !== "upgrade" || !choices[i]) return;
+  choices[i].apply(hero);
+  addText(hero.x, hero.y - 34, choices[i].name + "!", "#7fd4ff", 18);
+  beep(784, 0.15, "triangle", 0.06);
+  state = "playing";
+  nextWave();
+}
+
+// ---------- helpers ----------
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+function addText(x, y, s, color, size) { texts.push({ x, y, s, color, size: size || 15, life: 1.4 }); }
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = 40 + Math.random() * 160;
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.5 + Math.random() * 0.4, color, r: 2 + Math.random() * 3 });
+  }
+}
+function damageEnemy(e, dmg) {
+  const crit = Math.random() < hero.crit;
+  const d = crit ? dmg * 2 : dmg;
+  e.hp -= d; e.flash = 0.08;
+  addText(e.x, e.y - e.r - 6, String(Math.round(d)), crit ? "#ffd76a" : "#ffffff", crit ? 18 : 13);
+  if (e.hp <= 0 && !e.dead) {
+    e.dead = true; kills++; score += e.score; gold += e.gold;
+    hero.xp += e.xp;
+    burst(e.x, e.y, e.color, e.kind === "boss" ? 46 : 14);
+    beep(e.kind === "boss" ? 98 : 220, 0.12, "sawtooth", 0.035);
+    if (e.kind === "splitter") for (let i = 0; i < 3; i++) spawn("runner", e.x + (Math.random() - 0.5) * 40, e.y + (Math.random() - 0.5) * 40);
+    const need = 6 + hero.level * 4;
+    if (hero.xp >= need) {
+      hero.xp -= need; hero.level++; hero.dmg += 2; hero.maxHp += 10;
+      hero.hp = Math.min(hero.maxHp, hero.hp + 25);
+      addText(hero.x, hero.y - 40, "LEVEL " + hero.level + "!", "#ffd76a", 22);
+      burst(hero.x, hero.y, "#ffd76a", 26); beep(1046, 0.2, "triangle", 0.06);
+    }
+  }
+}
+
+// ---------- combat ----------
+function heroAttack() {
+  const base = Math.atan2(mouse.y - hero.y, mouse.x - hero.x);
+  for (let i = 0; i < hero.multi; i++) {
+    const a = base + (i - (hero.multi - 1) / 2) * 0.13;
+    bolts.push({ x: hero.x + Math.cos(a) * 20, y: hero.y + Math.sin(a) * 20,
+      vx: Math.cos(a) * 560, vy: Math.sin(a) * 560, r: 5, dmg: hero.dmg,
+      pierce: hero.pierce, life: 1.1, hit: new Set() });
+  }
+  beep(660, 0.06, "square", 0.025);
+}
+function nova() {
+  if (hero.novaCd > 0) return;
+  hero.novaCd = 6;
+  burst(hero.x, hero.y, "#7fd4ff", 34); shake = Math.max(shake, 4);
+  beep(330, 0.25, "sine", 0.07);
+  for (const e of enemies) if (dist(hero, e) < 150) { e.slow = 2.2; damageEnemy(e, hero.dmg * 2.2); }
+}
+function ultimate() {
+  if (hero.ultCd > 0) return;
+  hero.ultCd = 22; shake = 10;
+  addText(W / 2, 120, "CRYSTAL JUDGMENT!", "#ffd76a", 30);
+  beep(131, 0.5, "sawtooth", 0.08);
+  for (const e of [...enemies]) { burst(e.x, e.y, "#ffd76a", 10); damageEnemy(e, hero.dmg * 6); }
+}
+function dash() {
+  if (hero.dashCd > 0) return;
+  hero.dashCd = 2.4;
+  const a = Math.atan2(mouse.y - hero.y, mouse.x - hero.x);
+  burst(hero.x, hero.y, "#7fd4ff", 12);
+  hero.x = Math.max(24, Math.min(W - 24, hero.x + Math.cos(a) * 130));
+  hero.y = Math.max(24, Math.min(H - 24, hero.y + Math.sin(a) * 130));
+  beep(880, 0.1, "sine", 0.05);
+}
+
+// ---------- update ----------
+function update(dt) {
+  time += dt;
+  for (const t of texts) { t.y -= 34 * dt; t.life -= dt; }
+  texts = texts.filter(t => t.life > 0);
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.92; p.vy *= 0.92; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  shake = Math.max(0, shake - dt * 26);
+  if (state !== "playing") return;
+
+  // hero movement
+  let mx = (keys.d ? 1 : 0) - (keys.a ? 1 : 0), my = (keys.s ? 1 : 0) - (keys.w ? 1 : 0);
+  if (mx || my) { const l = Math.hypot(mx, my); hero.x += mx / l * hero.speed * dt; hero.y += my / l * hero.speed * dt; }
+  hero.x = Math.max(24, Math.min(W - 24, hero.x));
+  hero.y = Math.max(24, Math.min(H - 24, hero.y));
+  hero.hp = Math.min(hero.maxHp, hero.hp + hero.regen * dt);
+  hero.cd -= dt; hero.dashCd -= dt; hero.novaCd -= dt; hero.ultCd -= dt;
+  if ((mouse.down || keys[" "]) && hero.cd <= 0) { heroAttack(); hero.cd = hero.fireRate; }
+
+  // spawning
+  if (spawnQueue.length) {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { spawn(spawnQueue.shift()); spawnTimer = Math.max(0.22, 0.85 - wave * 0.04); }
+  }
+
+  // turrets auto-fire at nearest enemy in range
+  for (const t of TURRETS) {
+    t.cd = (t.cd || 0) - dt;
+    let best = null, bd = 250;
+    for (const e of enemies) { const d = dist(t, e); if (d < bd) { bd = d; best = e; } }
+    if (best && t.cd <= 0) {
+      t.cd = 0.9;
+      const a = Math.atan2(best.y - t.y, best.x - t.x);
+      bolts.push({ x: t.x, y: t.y - 18, vx: Math.cos(a) * 460, vy: Math.sin(a) * 460,
+        r: 5, dmg: 13 + wave, pierce: 0, life: 1, hit: new Set(), turret: true });
+    }
+  }
+
+  // bolts
+  for (const b of bolts) {
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    for (const e of enemies) {
+      if (e.dead || b.hit.has(e)) continue;
+      if (Math.hypot(b.x - e.x, b.y - e.y) < b.r + e.r) {
+        b.hit.add(e); damageEnemy(e, b.dmg);
+        if (b.pierce > 0) b.pierce--; else { b.life = 0; break; }
+      }
+    }
+  }
+  bolts = bolts.filter(b => b.life > 0 && b.x > -30 && b.x < W + 30 && b.y > -30 && b.y < H + 30);
+
+  // enemy orbs (spitter shots)
+  for (const o of orbs) {
+    o.x += o.vx * dt; o.y += o.vy * dt; o.life -= dt;
+    if (Math.hypot(o.x - hero.x, o.y - hero.y) < o.r + hero.r) { o.life = 0; hurtHero(o.dmg); }
+  }
+  orbs = orbs.filter(o => o.life > 0);
+
+  // enemies march down the lane toward the Nexus; fight hero if close
+  for (const e of enemies) {
+    if (e.dead) continue;
+    e.flash -= dt; e.atkCd -= dt; e.shootCd -= dt;
+    const slowF = e.slow > 0 ? 0.45 : 1; e.slow -= dt;
+    const dNexus = Math.hypot(e.x - NEXUS.x, e.y - NEXUS.y);
+    const dHero = dist(e, hero);
+    if (e.range && dHero < e.range && dHero > 90) {
+      if (e.shootCd <= 0) {
+        e.shootCd = 1.7;
+        const a = Math.atan2(hero.y - e.y, hero.x - e.x);
+        orbs.push({ x: e.x, y: e.y, vx: Math.cos(a) * 250, vy: Math.sin(a) * 250, r: 6, dmg: e.dmg, life: 2 });
+      }
+    } else if (dHero < e.r + hero.r + 4) {
+      if (e.atkCd <= 0) { e.atkCd = 0.8; hurtHero(e.dmg); }
+    } else if (dNexus < e.r + NEXUS.r + 4) {
+      if (e.atkCd <= 0) {
+        e.atkCd = 0.9; nexusHp -= e.dmg; shake = Math.max(shake, 5);
+        addText(NEXUS.x + 40, NEXUS.y - 50, "-" + e.dmg, "#ff6b81", 16);
+        beep(147, 0.15, "sawtooth", 0.05);
+        if (nexusHp <= 0) { nexusHp = 0; gameOver("The Nexus Crystal has fallen."); }
+      }
+    } else {
+      const a = Math.atan2(NEXUS.y - e.y, NEXUS.x - e.x);
+      e.x += Math.cos(a) * e.speed * slowF * dt;
+      e.y += Math.sin(a) * e.speed * slowF * dt;
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  if (waveActive && !spawnQueue.length && !enemies.length && state === "playing") {
+    waveActive = false;
+    const bonus = 20 + wave * 5; gold += bonus; score += wave * 25;
+    addText(W / 2, 110, "Wave cleared! +" + bonus + " gold", "#8dff9a", 22);
+    beep(523, 0.2, "triangle", 0.06);
+    offerUpgrades();
+  }
+}
+function hurtHero(dmg) {
+  hero.hp -= dmg; shake = Math.max(shake, 3);
+  beep(196, 0.12, "sawtooth", 0.045);
+  if (hero.hp <= 0) { hero.hp = 0; gameOver("Your champion has fallen."); }
+}
+function gameOver(why) {
+  state = "over"; shake = 12;
+  burst(hero.x, hero.y, "#ffd76a", 50);
+  addText(W / 2, H / 2 - 60, why, "#ff6b81", 24);
+}
+
+// ---------- drawing ----------
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  // lane field
+  const g = ctx.createLinearGradient(0, 0, W, 0);
+  g.addColorStop(0, "#12204d"); g.addColorStop(0.5, "#0d2b33"); g.addColorStop(1, "#2b1230");
+  ctx.fillStyle = g; ctx.fillRect(-14, -14, W + 28, H + 28);
+  ctx.fillStyle = "#ffffff10";
+  ctx.beginPath(); ctx.moveTo(0, H / 2 - 120); ctx.lineTo(W, H / 2 - 190); ctx.lineTo(W, H / 2 + 190); ctx.lineTo(0, H / 2 + 120); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#ffffff22"; ctx.setLineDash([10, 12]);
+  ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke(); ctx.setLineDash([]);
+  // decorative crystals
+  for (const [x, y, s] of [[180,80,14],[520,66,11],[760,96,15],[640,470,12],[420,486,10],[860,440,13]]) {
+    ctx.fillStyle = "#7fd4ff55";
+    ctx.beginPath(); ctx.moveTo(x, y - s); ctx.lineTo(x + s * 0.6, y); ctx.lineTo(x, y + s); ctx.lineTo(x - s * 0.6, y); ctx.closePath(); ctx.fill();
+  }
+  // turrets
+  for (const t of TURRETS) {
+    ctx.fillStyle = "#31437f"; ctx.fillRect(t.x - 16, t.y - 6, 32, 40);
+    ctx.fillStyle = "#7fd4ff";
+    ctx.beginPath(); ctx.moveTo(t.x, t.y - 34); ctx.lineTo(t.x + 12, t.y - 8); ctx.lineTo(t.x - 12, t.y - 8); ctx.closePath(); ctx.fill();
+  }
+  // nexus crystal
+  const pulse = 1 + Math.sin(time * 3) * 0.06;
+  ctx.save(); ctx.translate(NEXUS.x, NEXUS.y); ctx.scale(pulse, pulse);
+  ctx.fillStyle = "#ffd76a"; ctx.shadowColor = "#ffd76a"; ctx.shadowBlur = 26;
+  ctx.beginPath(); ctx.moveTo(0, -46); ctx.lineTo(26, -8); ctx.lineTo(14, 42); ctx.lineTo(-14, 42); ctx.lineTo(-26, -8); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#fff3c4";
+  ctx.beginPath(); ctx.moveTo(0, -46); ctx.lineTo(13, -8); ctx.lineTo(0, 30); ctx.lineTo(-13, -8); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  bar(NEXUS.x - 46, NEXUS.y + 54, 92, 9, nexusHp / 500, "#ffd76a", "NEXUS " + Math.ceil(nexusHp));
+
+  // orbs & bolts
+  for (const o of orbs) { ctx.fillStyle = "#d18cff"; ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, 7); ctx.fill(); }
+  for (const b of bolts) {
+    ctx.fillStyle = b.turret ? "#9be7ff" : "#ffe9a3";
+    ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+  }
+  // enemies
+  for (const e of enemies) {
+    ctx.fillStyle = e.flash > 0 ? "#ffffff" : e.color;
+    ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, 7); ctx.fill();
+    ctx.fillStyle = "#00000055";
+    ctx.beginPath(); ctx.arc(e.x - e.r * 0.35, e.y - e.r * 0.2, e.r * 0.16, 0, 7); ctx.arc(e.x + e.r * 0.35, e.y - e.r * 0.2, e.r * 0.16, 0, 7); ctx.fill();
+    if (e.kind === "boss") { ctx.fillStyle = "#ffd76a"; ctx.font = "bold 15px sans-serif"; ctx.textAlign = "center"; ctx.fillText("♛", e.x, e.y - e.r - 14); }
+    bar(e.x - e.r, e.y - e.r - 11, e.r * 2, 5, Math.max(0, e.hp / e.maxHp), "#ff6b81");
+  }
+  // hero
+  if (hero && state !== "over") {
+    const a = Math.atan2(mouse.y - hero.y, mouse.x - hero.x);
+    ctx.save(); ctx.translate(hero.x, hero.y);
+    ctx.fillStyle = "#2f6fed"; ctx.shadowColor = "#7fd4ff"; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(0, 0, hero.r, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffd76a";
+    ctx.beginPath(); ctx.moveTo(Math.cos(a) * 26, Math.sin(a) * 26);
+    ctx.lineTo(Math.cos(a + 2.5) * 13, Math.sin(a + 2.5) * 13);
+    ctx.lineTo(Math.cos(a - 2.5) * 13, Math.sin(a - 2.5) * 13); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(0, 0, 6, 0, 7); ctx.fill();
+    ctx.restore();
+    bar(hero.x - 26, hero.y - 32, 52, 7, hero.hp / hero.maxHp, "#8dff9a");
+  }
+  for (const p of particles) { ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  for (const t of texts) {
+    ctx.globalAlpha = Math.min(1, t.life); ctx.fillStyle = t.color;
+    ctx.font = "bold " + t.size + "px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(t.s, t.x, t.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  drawHud();
+  if (state === "menu") overlay("NEXUS LANE", "Defend the Nexus Crystal from endless waves down the lane.",
+    "WASD move · Mouse aim · Click attack · Q dash · E nova · R ultimate", "Press ENTER or click Start");
+  if (state === "paused") overlay("PAUSED", "", "Press P to resume", "");
+  if (state === "over") overlay("GAME OVER", "Wave " + wave + " · Kills " + kills + " · Score " + score,
+    "Gold earned this run: " + gold, "Press ENTER or click Start to play again");
+  if (state === "upgrade") drawUpgrades();
+}
+function bar(x, y, w, h, frac, color, label) {
+  ctx.fillStyle = "#00000088"; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color; ctx.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
+  if (label) { ctx.fillStyle = "#fff"; ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center"; ctx.fillText(label, x + w / 2, y + h + 13); }
+}
+function drawHud() {
+  ctx.fillStyle = "#070b18cc"; ctx.fillRect(0, 0, W, 44);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "left";
+  const left = spawnQueue ? spawnQueue.length + enemies.length : 0;
+  ctx.fillText("Wave " + wave + "   Enemies " + left + "   Kills " + kills, 16, 28);
+  ctx.textAlign = "right";
+  ctx.fillText("Score " + score + "   Gold " + gold + (hero ? "   Lv " + hero.level : ""), W - 16, 28);
+  if (hero && (state === "playing" || state === "upgrade")) {
+    ctx.textAlign = "center"; ctx.font = "bold 13px sans-serif";
+    const cd = (label, v, key) => label + " [" + key + "] " + (v <= 0 ? "READY" : v.toFixed(1) + "s");
+    ctx.fillStyle = "#aebadd";
+    ctx.fillText(cd("Dash", hero.dashCd, "Q") + "    " + cd("Nova", hero.novaCd, "E") + "    " + cd("Ultimate", hero.ultCd, "R"), W / 2, H - 14);
+  }
+}
+function overlay(title, line1, line2, line3) {
+  ctx.fillStyle = "#070b18b8"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd76a"; ctx.font = "bold 52px sans-serif"; ctx.fillText(title, W / 2, H / 2 - 70);
+  ctx.fillStyle = "#e8ecff"; ctx.font = "20px sans-serif"; ctx.fillText(line1, W / 2, H / 2 - 24);
+  ctx.font = "16px sans-serif"; ctx.fillStyle = "#aebadd"; ctx.fillText(line2, W / 2, H / 2 + 14);
+  ctx.fillStyle = "#7fd4ff"; ctx.font = "bold 18px sans-serif"; ctx.fillText(line3, W / 2, H / 2 + 58);
+}
+function drawUpgrades() {
+  ctx.fillStyle = "#070b18c9"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.fillStyle = "#ffd76a"; ctx.font = "bold 32px sans-serif";
+  ctx.fillText("Wave " + wave + " cleared — choose an upgrade", W / 2, 130);
+  choices.forEach((c, i) => {
+    const x = W / 2 - 330 + i * 230, y = 190, w = 200, h = 170;
+    const hover = mouse.x > x && mouse.x < x + w && mouse.y > y && mouse.y < y + h;
+    ctx.fillStyle = hover ? "#26397c" : "#16224d";
+    ctx.strokeStyle = hover ? "#ffd76a" : "#3d55a8"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#7fd4ff"; ctx.font = "bold 15px sans-serif"; ctx.fillText("Press " + (i + 1), x + w / 2, y + 34);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 19px sans-serif";
+    wrapText(c.name, x + w / 2, y + 72, w - 24, 22);
+    ctx.fillStyle = "#aebadd"; ctx.font = "15px sans-serif";
+    wrapText(c.desc, x + w / 2, y + 122, w - 24, 19);
+  });
+}
+function wrapText(s, x, y, maxW, lh) {
+  const words = s.split(" "); let line = "", yy = y;
+  for (const w of words) {
+    if (ctx.measureText(line + w).width > maxW && line) { ctx.fillText(line.trim(), x, yy); line = ""; yy += lh; }
+    line += w + " ";
+  }
+  ctx.fillText(line.trim(), x, yy);
+}
+
+// ---------- input ----------
+function canvasPos(ev) {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (ev.clientX - r.left) * W / r.width;
+  mouse.y = (ev.clientY - r.top) * H / r.height;
+}
+cv.addEventListener("mousemove", canvasPos);
+cv.addEventListener("mousedown", ev => {
+  canvasPos(ev); mouse.down = true;
+  if (state === "menu" || state === "over") newGame();
+  else if (state === "upgrade") {
+    choices.forEach((c, i) => {
+      const x = W / 2 - 330 + i * 230, y = 190;
+      if (mouse.x > x && mouse.x < x + 200 && mouse.y > y && mouse.y < y + 170) pickUpgrade(i);
+    });
+  }
+});
+window.addEventListener("mouseup", () => mouse.down = false);
+window.addEventListener("keydown", ev => {
+  const k = ev.key.toLowerCase();
+  keys[k] = true;
+  if ([" ", "arrowup", "arrowdown"].includes(k)) ev.preventDefault();
+  if (k === "enter" && (state === "menu" || state === "over")) newGame();
+  if (k === "p" && state === "playing") state = "paused";
+  else if (k === "p" && state === "paused") state = "playing";
+  if (k === "m") muted = !muted;
+  if (state === "playing") {
+    if (k === "q") dash();
+    if (k === "e") nova();
+    if (k === "r") ultimate();
+  }
+  if (state === "upgrade" && ["1", "2", "3"].includes(k)) pickUpgrade(Number(k) - 1);
+});
+window.addEventListener("keyup", ev => keys[ev.key.toLowerCase()] = false);
+document.getElementById("startBtn").addEventListener("click", newGame);
+
+// menu backdrop state
+hero = resetHero(); nexusHp = 500; enemies = []; bolts = []; orbs = []; particles = []; texts = []; spawnQueue = [];
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+// exposed for automated smoke tests
+window.__nexusLane = { newGame, pickUpgrade, get state() { return state; },
+  get wave() { return wave; }, get score() { return score; }, get enemies() { return enemies.length; } };
+</script>
+</body>
+</html>
